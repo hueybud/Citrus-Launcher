@@ -21,6 +21,7 @@ const installDolphin = require("./api").installDolphin;
 const openDolphin = require("./api").openDolphin;
 const https = require('https');
 const { createUserJSON } = require('./api');
+const crypto = require('crypto');
 var mainWindow;
 
 console.log(process.argv);
@@ -61,7 +62,7 @@ ipcMain.handle("showDialog", async (event, ...args) => {
 })
 
 ipcMain.handle("login", async () => {
-  authWindow();
+  openAuthWindow();
 })
 
 class AppUpdater {
@@ -92,88 +93,123 @@ class AppUpdater {
   }
 }
 
-function authWindow() {
-  var authWindow = new BrowserWindow({
-    width: 800, 
-    height: 600, 
-    show: false, 
-    'node-integration': false,
-    'web-security': false
+function openAuthWindow() {
+  let authWindow = new BrowserWindow({
+    width: 800,
+    height: 600,
+    show: false,
+    webPreferences: {
+      nodeIntegration: false,
+      webSecurity: false
+    }
   });
-  // This is just an example url - follow the guide for whatever service you are using
+
   const DISCORD_HOST = "https://discord.com";
-  const OAUTH_CLIENT_ID = "976164178203123732";
-  const OAUTH_CLIENT_SECRET = "6DI96hoqna2WjJhUpuzNY1rM9Vrz2tv4";
-  let redirection = DISCORD_HOST + "/api/oauth2/authorize?client_id=" + OAUTH_CLIENT_ID +
-  "&redirect_uri=" + "&response_type=code" +
-  "&scope=guilds.members.read%20identify%20guilds%20guilds.join";
-  authWindow.loadURL(redirection);
-  authWindow.show();
-  // 'will-navigate' is an event emitted when the window.location changes
-  // newUrl should contain the tokens you need
-  authWindow.webContents.on('will-navigate', async function (event, newUrl) {
-      console.log(newUrl);
-      const code = newUrl.split("?code=")[1];
-      console.log(code)
-      // More complex code to handle tokens goes here
-      const API_ENDPOINT = DISCORD_HOST + "/api/v10";
-      const baseUrl = "http://localhost:3001"
-      const data = {
-          'client_id': OAUTH_CLIENT_ID,
-          'client_secret': OAUTH_CLIENT_SECRET,
-          'grant_type': 'authorization_code',
-          'code': code,
-          'redirect_uri': baseUrl
-      };
-      const headers = {
-          headers: {
-              'Content-Type': 'application/x-www-form-urlencoded'
-          }
-      };
-      let oAuthToken;
-      try {
-        const oAuthResult = await axios.post(`${API_ENDPOINT}/oauth2/token`, new URLSearchParams(data), headers)
-        oAuthToken = oAuthResult.data
-        console.log(oAuthToken)
-        // post to mariostrikers.gg server for them to validate us via bearer
-      } catch (err) {
-        console.log(err.code)
-        return;
-      }
+  const OAUTH_CLIENT_ID = "1577395353936728064";
+  const REDIRECT_URI = "http://localhost:3001";
 
-      let jwtRequest;
-      try {
-        // we should only disabled if we are doing this in dev cuz in reality the mariostrikers.gg endpoint is signed
-        jwtRequest = await axios.post(`${getCitrusWebBaseEndpoint()}/setupUser`, oAuthToken, {httpsAgent: new https.Agent({
-          rejectUnauthorized: false
-        })})
-        console.log(`Received userId and JWT from server: ${JSON.stringify(jwtRequest.data)}`)
-      } catch (err) {
-        console.log(`Failed to setup user ${err.message}`)
-      }
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto
+    .createHash('sha256')
+    .update(codeVerifier)
+    .digest('base64url');
 
-      try {
-        const userConfigData = {
-          userConfig: {
-            discordId: jwtRequest.data.discordId,
-            discordGlobalName: jwtRequest.data.discordGlobalName,
-            discordAvatar: jwtRequest.data.discordAvatar,
-            jwt: jwtRequest.data.jwt,
-          }
-        }
-        await axios.post(`http://localhost:8082/updateUserConfig`, userConfigData)
-      } catch (err) {
-        console.log(err)
-      } finally {
-        authWindow.close();
-      }
-      
+  const authParams = new URLSearchParams({
+    client_id: OAUTH_CLIENT_ID,
+    response_type: 'code',
+    redirect_uri: REDIRECT_URI,
+    scope: 'identify',
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
   });
 
-  authWindow.on('closed', function() {
-      authWindow = null;
-      console.log(`Reloading after logging in`)
-      mainWindow.loadFile('index.html')
+  let handled = false; // Prevent double-firing across will-navigate / will-redirect
+
+  async function handleCallback(event, newUrl) {
+    // 1. Ignore intermediate Discord login pages
+    if (!newUrl.startsWith(REDIRECT_URI) || handled) {
+      return;
+    }
+
+    // 2. Stop Electron from actually trying to load localhost:3001
+    event.preventDefault();
+    handled = true;
+
+    // 3. Extract `code` from the redirect URL
+    const parsedUrl = new URL(newUrl);
+    const code = parsedUrl.searchParams.get('code');
+
+    if (!code) {
+      console.error('OAuth callback missing code or user denied access:', parsedUrl.searchParams.get('error'));
+      authWindow.close();
+      return;
+    }
+
+    const API_ENDPOINT = DISCORD_HOST + "/api/v10";
+    const data = {
+      client_id: OAUTH_CLIENT_ID,
+      grant_type: 'authorization_code',
+      code: code,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: codeVerifier
+    };
+
+    let oAuthToken;
+    try {
+      const oAuthResult = await axios.post(
+        `${API_ENDPOINT}/oauth2/token`,
+        new URLSearchParams(data),
+        { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
+      );
+      oAuthToken = oAuthResult.data;
+    } catch (err) {
+      console.error('Discord token exchange failed:', err.response?.data || err.message);
+      authWindow.close();
+      return;
+    }
+
+    let jwtRequest;
+    try {
+      jwtRequest = await axios.post(
+        `${getCitrusWebBaseEndpoint()}/setupUser`,
+        oAuthToken,
+        { httpsAgent: new https.Agent({ rejectUnauthorized: false }) }
+      );
+      console.log(`Received userId and JWT from server: ${JSON.stringify(jwtRequest.data)}`);
+    } catch (err) {
+      console.error(`Failed to setup user: ${err.message}`);
+      authWindow.close();
+      return;
+    }
+
+    try {
+      const userConfigData = {
+        userConfig: {
+          discordId: jwtRequest.data.discordId,
+          discordGlobalName: jwtRequest.data.discordGlobalName,
+          discordAvatar: jwtRequest.data.discordAvatar,
+          jwt: jwtRequest.data.jwt,
+        }
+      };
+      await axios.post(`http://localhost:8082/updateUserConfig`, userConfigData);
+    } catch (err) {
+      console.error('Failed to update local user config:', err.message);
+    } finally {
+      authWindow.close();
+    }
+  }
+
+  // Listen to both events so Electron catches the redirect regardless of version
+  authWindow.webContents.on('will-navigate', handleCallback);
+  authWindow.webContents.on('will-redirect', handleCallback);
+
+  authWindow.loadURL(`${DISCORD_HOST}/oauth2/authorize?${authParams.toString()}`);
+  authWindow.show();
+
+  authWindow.on('closed', function () {
+    authWindow = null;
+    console.log(`Reloading after logging in`);
+    mainWindow.loadFile('index.html');
   });
 }
 
